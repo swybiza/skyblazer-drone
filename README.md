@@ -3,16 +3,26 @@
 # SkyBlazer — Custom FPV Racing Quadcopter
 
 **A from-scratch, hand-built FPV quadcopter designed for full manual (Acro) flight —
-built as a hands-on engineering platform for flight control, embedded systems and, later, onboard autonomy.**
+an electrical-engineering platform for power electronics, BLDC motor control, RF links, embedded firmware and, later, onboard autonomy.**
 
 ![Status](https://img.shields.io/badge/status-pre--flight%20testing-orange)
 ![Firmware](https://img.shields.io/badge/firmware-Betaflight-blue)
 ![Radio](https://img.shields.io/badge/radio%20link-ExpressLRS%202.4%20GHz-informational)
 ![Power](https://img.shields.io/badge/power-4S%20%2F%206S%20LiPo-yellow)
+![Domain](https://img.shields.io/badge/domain-Electrical%20Engineering-purple)
 
 <img src="docs/images/build-electronics-wiring.jpg" alt="SkyBlazer quadcopter on the workbench during electronics integration" width="420">
 
 </div>
+
+---
+
+### At a glance
+
+- **Integrated four subsystems end-to-end:** high-current power path, 3-phase BLDC motor drive, 2.4 GHz control link and 5.8 GHz video link.
+- **Electrical design decisions documented and justified:** power distribution, voltage rails, noise/EMI mitigation, antenna placement.
+- **Analysis before hardware:** motor-speed, current-budget, thrust-to-weight and flight-time calculations; RF wavelength and antenna sizing.
+- **Engineering process:** incremental verification plan (continuity → current-limited power-up → failsafe → flight), version-controlled configuration, build log.
 
 ---
 
@@ -23,14 +33,15 @@ built as a hands-on engineering platform for flight control, embedded systems an
 3. [System Architecture](#3-system-architecture)
 4. [Hardware Specification & Design Rationale](#4-hardware-specification--design-rationale)
 5. [Engineering Analysis](#5-engineering-analysis)
-6. [Build Process](#6-build-process)
-7. [Firmware & Configuration](#7-firmware--configuration)
-8. [Verification & Test Plan](#8-verification--test-plan)
-9. [Challenges & Lessons Learned](#9-challenges--lessons-learned)
-10. [Roadmap](#10-roadmap)
-11. [Skills Demonstrated](#11-skills-demonstrated)
-12. [Safety & Compliance](#12-safety--compliance)
-13. [About the Author](#13-about-the-author)
+6. [Electrical Design](#6-electrical-design)
+7. [Build Process](#7-build-process)
+8. [Firmware & Configuration](#8-firmware--configuration)
+9. [Verification & Test Plan](#9-verification--test-plan)
+10. [Challenges & Lessons Learned](#10-challenges--lessons-learned)
+11. [Roadmap](#11-roadmap)
+12. [Skills Demonstrated](#12-skills-demonstrated)
+13. [Safety & Compliance](#13-safety--compliance)
+14. [About the Author](#14-about-the-author)
 
 ---
 
@@ -166,7 +177,82 @@ Blackbox/OSD after the first flights to replace the estimate with measured value
 
 ---
 
-## 6. Build Process
+## 6. Electrical Design
+
+### 6.1 Power distribution
+
+```mermaid
+flowchart LR
+    BAT["LiPo 4S/6S<br/>14.8–25.2 V"] -->|XT60, high-current leads| CAP["Bulk low-ESR<br/>capacitor"]
+    CAP --> ESC["4-in-1 ESC<br/>4 × 3-phase<br/>MOSFET bridges"]
+    ESC -->|3 phases each| M["4 × BLDC motors"]
+    ESC -->|VBAT + GND + signals<br/>stack harness| FC["Flight controller"]
+    FC --> R5["5 V regulator"] --> RX["ELRS receiver"]
+    FC --> RV["Video supply rail"] --> CAM["FPV camera"] & VTX["VTX"]
+    FC --> DIV["Resistor divider"] --> ADC["MCU ADC<br/>battery voltage"]
+```
+
+- **Two current domains.** The motor current (tens of amps) flows only through the battery leads,
+  ESC and motor phases. Low-current electronics are supplied from regulated rails on the FC, keeping
+  sensitive circuits off the high-current path.
+- **Voltage-range check.** Every component's input range was checked against the rail feeding it, and the
+  ESC and VTX were checked against the **full-charge 6S voltage (25.2 V)**, not only the nominal 22.2 V.
+- **Battery voltage sensing.** VBAT is scaled through a resistor divider into the MCU's 3.3 V ADC.
+  The scale factor is calibrated in Betaflight against a multimeter reading, so low-voltage warnings are accurate.
+
+### 6.2 LiPo characteristics used in the design
+
+| Parameter | Per cell | 4S | 6S |
+|---|---|---|---|
+| Fully charged | 4.20 V | 16.8 V | 25.2 V |
+| Nominal | 3.70 V | 14.8 V | 22.2 V |
+| Land warning (under load) | ≈ 3.50 V | 14.0 V | 21.0 V |
+| Never discharge below | 3.00 V | 12.0 V | 18.0 V |
+
+These thresholds are configured as OSD warnings to protect the pack.
+
+### 6.3 BLDC motor drive & DShot
+
+- Each motor is a **3-phase brushless (BLDC)** machine driven by a three half-bridge MOSFET stage in the ESC.
+- **BLHeli_S** firmware uses **sensorless commutation**: it detects the back-EMF zero crossing on the
+  un-driven phase to time six-step commutation — no hall sensors needed.
+- The FC commands the ESC with **DShot600**, a digital serial protocol:
+
+| Field | Bits | Notes |
+|---|---|---|
+| Throttle value | 11 | 0–2047 (values 48–2047 = throttle, lower values = commands) |
+| Telemetry request | 1 | |
+| Checksum (CRC) | 4 | Detects corrupted frames |
+| **Frame** | **16** | 600 kbit/s → ≈ 1.67 µs/bit → ≈ 27 µs per frame |
+
+  Compared with analog PWM, DShot needs no ESC calibration, is immune to small timing drift, and
+  rejects corrupted commands through the checksum.
+
+### 6.4 Noise, EMI & vibration
+
+| Source | Effect | Mitigation |
+|---|---|---|
+| MOSFET switching & lead inductance | Voltage spikes on the battery bus can reach above pack voltage and damage the ESC or FC | Low-ESR bulk capacitor at the ESC power pads, voltage rating with margin above 25.2 V; short battery leads |
+| High-current wiring near signal lines | Noise coupled into gyro, receiver and video (lines in the FPV image) | Physical separation of power and signal wiring; twisted signal pairs where possible |
+| Motor / propeller vibration | Mechanical noise on the gyro → hot motors, oscillation | Soft-mounted FC stack; Betaflight gyro and D-term low-pass filtering; RPM filtering planned (see Roadmap) |
+
+### 6.5 RF links & antennas
+
+| Link | Frequency | Wavelength λ = c/f | Quarter-wave element |
+|---|---|---|---|
+| Control (ExpressLRS) | 2.4 GHz | ≈ 12.5 cm | ≈ 3.1 cm |
+| Video (analog VTX) | 5.8 GHz | ≈ 5.2 cm | ≈ 1.3 cm |
+
+- The two links are in separate bands, so they do not interfere directly; their antennas are still
+  mounted apart.
+- **Carbon fibre is conductive and blocks RF**, so the antennas are mounted to protrude clear of the frame,
+  with the receiver's two antenna elements at an angle to each other to reduce orientation-dependent fades.
+- Video antenna polarisation (RHCP/LHCP) must match the goggles' antenna.
+- **The VTX is never powered without an antenna attached**, since the RF output stage can be damaged by reflected power.
+
+---
+
+## 7. Build Process
 
 | Stage | Work performed | Status |
 |---|---|---|
@@ -190,7 +276,7 @@ A dated, step-by-step record is kept in the [build log](docs/build-log.md).
 
 ---
 
-## 7. Firmware & Configuration
+## 8. Firmware & Configuration
 
 - **Firmware:** Betaflight, configured through Betaflight Configurator.
 - **Receiver:** CRSF protocol on a dedicated UART; ELRS receiver bound to the transmitter.
@@ -205,7 +291,7 @@ and every tuning change is tracked under version control.
 
 ---
 
-## 8. Verification & Test Plan
+## 9. Verification & Test Plan
 
 Testing follows an incremental, risk-reducing order. Full procedure and results table:
 [`docs/test-plan.md`](docs/test-plan.md).
@@ -218,9 +304,19 @@ Testing follows an incremental, risk-reducing order. Full procedure and results 
 6. **Flight — Acro:** progressive manoeuvres; record Blackbox data.
 7. **Tuning:** iterate PID/filter settings against Blackbox gyro traces and motor-temperature checks.
 
+**Planned electrical measurements**
+
+| Measurement | Instrument | Purpose |
+|---|---|---|
+| VBAT ripple during motor spin-up (with / without bulk capacitor) | Oscilloscope | Quantify switching noise and validate the capacitor choice |
+| DShot signal integrity at the ESC input | Oscilloscope | Verify clean edges and bit timing (≈ 1.67 µs/bit at DShot600) |
+| Regulated rail voltages under load | Multimeter / oscilloscope | Confirm rails stay within component input ranges |
+| VBAT ADC calibration | Multimeter vs. OSD reading | Calibrate Betaflight voltage scale for accurate low-battery warnings |
+| Thrust, current and efficiency per motor | Thrust stand + power meter | Measured thrust curve, g/W efficiency, real TWR |
+
 ---
 
-## 9. Challenges & Lessons Learned
+## 10. Challenges & Lessons Learned
 
 - **Wiring in tight spaces** — planning wire lengths and routing before soldering avoids stress on pads
   and keeps the signal wires away from high-current paths (reduces electrical noise on the gyro).
@@ -235,10 +331,13 @@ Testing follows an incremental, risk-reducing order. Full procedure and results 
 
 ---
 
-## 10. Roadmap
+## 11. Roadmap
 
 - [ ] Complete pre-flight verification and maiden flight
 - [ ] PID and rate tuning with Blackbox analysis
+- [ ] Flash Bluejay ESC firmware to enable bidirectional DShot and Betaflight RPM filtering
+- [ ] Oscilloscope measurements of supply ripple and DShot signal (see section 9)
+- [ ] Build a simple thrust stand (load cell + HX711 + microcontroller) to measure thrust and efficiency
 - [ ] Publish measured data: AUW, thrust-to-weight, current draw, flight time
 - [ ] Record and publish FPV flight footage
 - [ ] Telemetry dashboard (battery, link quality, GPS) via ELRS telemetry / MAVLink-style data
@@ -248,21 +347,23 @@ Testing follows an incremental, risk-reducing order. Full procedure and results 
 
 ---
 
-## 11. Skills Demonstrated
+## 12. Skills Demonstrated
 
 | Area | Skills |
 |---|---|
 | Systems engineering | Requirements definition, component trade-offs, integration of mechanical, electrical and RF subsystems |
-| Electronics | Soldering, power distribution, wiring for EMI, battery and current-budget calculations |
+| Power electronics | High-current power distribution, LiPo characteristics, bulk decoupling, current & voltage budgets |
+| Motor control | 3-phase BLDC drive, sensorless back-EMF commutation, DShot digital protocol |
+| Electronics & assembly | Soldering (power and fine-pitch signal pads), wiring for EMI, multimeter-based verification |
 | Embedded / firmware | Betaflight configuration, serial protocols (CRSF, SmartAudio), DShot motor control |
 | Control systems | PID control loop, rate-mode flight dynamics, filter tuning (in progress) |
-| RF & communications | 2.4 GHz ExpressLRS control link, 5.8 GHz analog video, antenna placement |
+| RF & communications | 2.4 GHz ExpressLRS control link, 5.8 GHz analog video, wavelength/antenna sizing, polarisation and placement |
 | Testing & safety | Incremental test planning, failsafe validation, risk-reduction procedures |
 | Documentation | Technical write-up, version-controlled configuration, build log |
 
 ---
 
-## 12. Safety & Compliance
+## 13. Safety & Compliance
 
 - All flights are performed in open areas away from people, buildings and airports, in accordance with
   local civil aviation regulations.
@@ -272,11 +373,14 @@ Testing follows an incremental, risk-reducing order. Full procedure and results 
 
 ---
 
-## 13. About the Author
+## 14. About the Author
 
-Engineering student with a strong interest in robotics, embedded systems, UAVs and AI.
-I built SkyBlazer to learn by doing — taking a system from component selection through integration
-and testing — and as a stepping stone towards smart, autonomous systems.
+Electrical Engineering student at Ben-Gurion University of the Negev, with a strong interest in
+power electronics, embedded systems, RF, robotics and AI.
+I built SkyBlazer to learn by doing — taking a real system from component selection through electrical
+integration and testing — and as a stepping stone towards smart, autonomous systems.
+
+**Looking for:** a student position in electrical / hardware / embedded engineering.
 
 📫 **Contact:** <!-- Add your LinkedIn / email here --> LinkedIn · Email
 
