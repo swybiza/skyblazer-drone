@@ -382,7 +382,7 @@ integration and testing — and as a stepping stone towards smart, autonomous sy
 
 **Looking for:** a student position in electrical / hardware / embedded engineering.
 
-📫 **Contact:** <!-- Add your LinkedIn / email here --> LinkedIn · Email
+📫 **Contact:** [roncohen200@gmail.com](mailto:roncohen200@gmail.com)
 
 ---
 
